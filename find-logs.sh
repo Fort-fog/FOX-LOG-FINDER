@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 #
-# find-logs.sh — поиск лог-файлов установленных приложений в Ubuntu (v1.2.0).
+# find-logs.sh — поиск лог-файлов установленных приложений в Ubuntu (v1.3.0).
+#
+# Режимы:
+#   обычный отчёт; --stream (для GUI); --monitor [N] (мониторинг роста);
+#   --follow ФАЙЛ (следить за новым содержимым); --search ПАТTERN (искать
+#   текст внутри журналов); их комбинации.
 #
 # Ищет в стандартных местах: /var/log, /var/tmp, /run/log, /var/snap, /var/crash,
 # каталоги контейнеров docker (если есть), а также в домашнем каталоге
@@ -22,7 +27,7 @@
 
 set -uo pipefail
 
-VERSION="1.2.0"
+VERSION="1.3.0"
 
 usage() {
   cat <<USAGE
@@ -44,6 +49,15 @@ find-logs.sh ${VERSION} — поиск лог-файлов установлен�
       --stream           выводить результаты по мере нахождения (TSV-строки со
                          служебными строками #ROOT и #DONE). Предназначен для
                          графического интерфейса; консольный отчёт не печатается
+      --monitor [СЕК]    мониторинг роста: каждый СЕК секунд (по умолчанию 5)
+                         показывать, какие журналы выросли/появились/исчезли;
+                         остановка по Ctrl+C
+      --follow ФАЙЛ      следить за новым содержимым ФАЙЛА (tail -F); можно
+                         несколько --follow; в сочетании с --search стримить
+                         только подходящие строки
+      --search ПАТTERN   искать ПАТTERN (регексп ERE, регистр не важен) внутри
+                         найденных журналов; вывод: путь:строка:содержимое
+      --max-hits N       ограничить число совпадений для --search (0 — без лимита)
   -o, --output FILE    записать полный результат в файл (человекочитаемая таблица)
   -h, --help           эта справка
   -V, --version        версия скрипта
@@ -96,6 +110,11 @@ WITH_JOURNAL=1
 WITH_HOME=1
 DB_JOURNALS=0
 STREAM=0
+MONITOR=0
+MONITOR_INTERVAL=5
+FOLLOW_FILES=()
+SEARCH_PATTERN=""
+MAX_HITS=0
 
 while (( $# )); do
   case $1 in
@@ -108,6 +127,13 @@ while (( $# )); do
     --no-home)     WITH_HOME=0; shift ;;
     --include-db-journals) DB_JOURNALS=1; shift ;;
     --stream)        STREAM=1; shift ;;
+    --monitor)
+      MONITOR=1
+      if [[ ${2:-} =~ ^[0-9]+$ ]]; then MONITOR_INTERVAL=$2; shift; fi
+      shift ;;
+    --follow)      [[ ${2:-} ]] || die "--follow требует файл"; FOLLOW_FILES+=("$2"); shift 2 ;;
+    --search)      [[ ${2:-} ]] || die "--search требует шаблон"; SEARCH_PATTERN=$2; shift 2 ;;
+    --max-hits)    [[ ${2:-} =~ ^[0-9]+$ ]] || die "--max-hits требует число"; MAX_HITS=$2; shift 2 ;;
     -o|--output)   OUTPUT=${2:?--output требует файл}; shift 2 ;;
     -h|--help)     usage; exit 0 ;;
     -V|--version)  echo "find-logs.sh $VERSION"; exit 0 ;;
@@ -205,8 +231,90 @@ scan_root() {
   exec 3>&-
 }
 
+# ---------- режим --follow: tail -F (с опциональным фильтром --search) ----------
+if (( ${#FOLLOW_FILES[@]} )); then
+  for f in "${FOLLOW_FILES[@]}"; do
+    [[ -e $f ]] || echo "предупреждение: файл пока не существует: $f" >&2
+  done
+  if [[ -n $SEARCH_PATTERN ]]; then
+    tail -n 20 -F -- "${FOLLOW_FILES[@]}" | grep -iE --line-buffered -- "$SEARCH_PATTERN"
+  else
+    tail -n 20 -F -- "${FOLLOW_FILES[@]}"
+  fi
+  exit 0
+fi
+
+# ---------- режим --monitor: периодическое сравнение размеров ----------
+if (( MONITOR )); then
+  [[ -n $SEARCH_PATTERN ]] && die "--search нельзя совместить с --monitor"
+  declare -A mon_prev=()
+  mon_scan() {
+    { for r in "${ROOTS[@]}"; do scan_root "$r"; done; } |
+      awk -F'\t' -v db="$DB_JOURNALS" '
+        !seen[$3]++ && (db == 1 || $3 !~ /\/[0-9][0-9][0-9][0-9][0-9][0-9]\.log$/) {
+          printf "%s\t%s\n", $3, $1
+        }'
+  }
+  MON_CHANGED=0
+  mon_diff() {
+    local path size prev now_map_str
+    local -A now_map=()
+    while IFS=$'\t' read -r path size; do
+      now_map[$path]=$size
+      if [[ -z ${mon_prev[$path]+x} ]]; then
+        printf '  новый:      %s (%s)\n' "$path" "$(numfmt --to=iec-i --suffix=B "$size" 2>/dev/null || echo "${size}B")"
+        MON_CHANGED=$((MON_CHANGED + 1))
+      elif (( size > mon_prev[$path] )); then
+        printf '  рост +%-9s %s (итого %s)\n' \
+          "$(numfmt --to=iec-i --suffix=B $((size - mon_prev[$path])) 2>/dev/null || echo "+$((size - mon_prev[$path]))B")" \
+          "$path" "$(numfmt --to=iec-i --suffix=B "$size" 2>/dev/null || echo "${size}B")"
+        MON_CHANGED=$((MON_CHANGED + 1))
+      elif (( size < mon_prev[$path] )); then
+        printf '  изменён:    %s (было %s, стало %s — возможна ротация)\n' \
+          "$path" \
+          "$(numfmt --to=iec-i --suffix=B "${mon_prev[$path]}" 2>/dev/null || echo "${mon_prev[$path]}B")" \
+          "$(numfmt --to=iec-i --suffix=B "$size" 2>/dev/null || echo "${size}B")"
+        MON_CHANGED=$((MON_CHANGED + 1))
+      fi
+    done < <(mon_scan)
+    for path in "${!mon_prev[@]}"; do
+      [[ -n ${now_map[$path]+x} ]] || { printf '  исчез:      %s\n' "$path"; MON_CHANGED=$((MON_CHANGED + 1)); }
+    done
+    mon_prev=()
+    for path in "${!now_map[@]}"; do mon_prev[$path]=${now_map[$path]}; done
+  }
+  trap 'echo; echo "Мониторинг остановлен."; exit 0' INT
+  echo "Мониторинг роста журналов: интервал ${MONITOR_INTERVAL} c, остановка по Ctrl+C"
+  mon_diff >/dev/null   # первый срез — молча
+  echo "Базовый срез: ${#mon_prev[@]} файл(ов). Рост показывается со следующего цикла."
+  while true; do
+    echo "=== $(date '+%Y-%m-%d %H:%M:%S') ==="
+    MON_CHANGED=0
+    mon_diff
+    (( MON_CHANGED == 0 )) && echo "  без изменений"
+    sleep "$MONITOR_INTERVAL"
+  done
+fi
+
 # ---------- сбор, дедупликация и фильтрация (без временных файлов) ----------
 NOW=$(date +%s)
+
+# ---------- режим --search: grep внутри найденных журналов ----------
+if [[ -n $SEARCH_PATTERN ]]; then
+  echo "Поиск «$SEARCH_PATTERN» в найденных журналах (регистр не важен)…" >&2
+  {
+    for r in "${ROOTS[@]}"; do scan_root "$r"; done
+  } | awk -F'\t' -v db="$DB_JOURNALS" '
+        !seen[$3]++ && (db == 1 || $3 !~ /\/[0-9][0-9][0-9][0-9][0-9][0-9]\.log$/) {
+          printf "%s\0", $3
+        }
+        END { printf "\n" > "/dev/stderr" }
+      ' 2>/dev/null |
+  xargs -0 -r grep -inHE -- "$SEARCH_PATTERN" 2>/dev/null |
+  { if (( MAX_HITS > 0 )); then head -n "$MAX_HITS"; else cat; fi; }
+  echo "Поиск завершён." >&2
+  exit 0
+fi
 
 # Режим --stream: те же поиск/дедупликация/фильтрация, но строки выводятся по
 # мере нахождения (для графического интерфейса). Формат: служебные строки

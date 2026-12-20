@@ -13,6 +13,12 @@ find-logs-gui.py — графический интерфейс поиска ло
   * сортировка по клику на заголовок столбца (размер / дата / имя);
   * открытие журнала в стандартном приложении, его каталога — в файловом
     менеджере, копирование пути, сохранение отчёта в файл;
+  * мониторинг роста журналов: каждые 3 секунды видно, какие приложения
+    активно пишут на диск (без перезапуска поиска);
+  * поиск ошибок и любого текста внутри журналов (grep) — результаты в
+    отдельном окне, двойной клик открывает журнал;
+  * наблюдение за появлением новых записей: живой tail -F выбранного журнала
+    с подсветкой строк, похожих на ошибки;
   * программа только читает журналы: ничего не удаляет и не изменяет.
 
 Зависимости: python3 и python3-gi (GTK3) — штатные для Ubuntu; рядом должен
@@ -21,6 +27,7 @@ find-logs-gui.py — графический интерфейс поиска ло
 
 import os
 import queue
+import re
 import shutil
 import signal
 import subprocess
@@ -102,6 +109,265 @@ class SearchWorker(threading.Thread):
                 self.proc.terminate()
 
 
+class GrepWorker(threading.Thread):
+    """grep -inE по файлам из таблицы (партиями по 100); результаты в очередь.
+
+    Формат строки grep с -Z --null: «путь\\0номер_строки:содержимое» —
+    разбор безопасен даже для путей с двоеточиями.
+    """
+
+    CHUNK = 100
+    MAX_HITS = 5000
+
+    def __init__(self, pattern: str, paths: list, events: "queue.Queue"):
+        super().__init__(daemon=True)
+        self.pattern = pattern
+        self.paths = paths
+        self.events = events
+        self.proc = None
+
+    def run(self) -> None:
+        hits = 0
+        capped = False
+        try:
+            for start in range(0, len(self.paths), self.CHUNK):
+                chunk = self.paths[start:start + self.CHUNK]
+                self.proc = subprocess.Popen(
+                    ["grep", "-n", "-I", "-i", "-E", "-Z", "--null",
+                     self.pattern, "--", *chunk],
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    start_new_session=True)
+                for raw in self.proc.stdout:  # type: ignore[union-attr]
+                    path_b, sep, rest = raw.partition(b"\0")
+                    if not sep:
+                        continue
+                    lineno_b, _, content_b = rest.partition(b":")
+                    self.events.put((
+                        "hit",
+                        path_b.decode("utf-8", errors="replace"),
+                        lineno_b.decode("utf-8", errors="replace"),
+                        content_b.rstrip(b"\n").decode("utf-8", errors="replace"),
+                    ))
+                    hits += 1
+                    if hits >= self.MAX_HITS:
+                        capped = True
+                        break
+                if self.proc is not None:
+                    self.proc.wait()
+                if capped:
+                    break
+        except OSError as exc:
+            self.events.put(("error", f"Не удалось запустить grep: {exc}"))
+        self.events.put(("grep_done", hits, capped))
+
+    def stop(self) -> None:
+        if self.proc is not None and self.proc.poll() is None:
+            try:
+                os.killpg(os.getpgid(self.proc.pid), signal.SIGTERM)
+            except (ProcessLookupError, PermissionError):
+                self.proc.terminate()
+
+
+class SearchResultsWindow(Gtk.Window):
+    """Окно результатов поиска текста внутри журналов."""
+
+    def __init__(self, parent, events: "queue.Queue", pattern: str):
+        super().__init__(title=f"Поиск в журналах: {pattern}")
+        self.set_default_size(950, 520)
+        self.parent = parent
+        self.events = events
+        self.hits = 0
+        self.worker = None  # заполняется снаружи, для остановки при закрытии
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        box.set_margin_top(8)
+        box.set_margin_bottom(8)
+        box.set_margin_start(10)
+        box.set_margin_end(10)
+        self.add(box)
+
+        top = Gtk.Box(spacing=6)
+        box.pack_start(top, False, False, 0)
+        self.label = Gtk.Label(label="Идёт поиск…", halign=Gtk.Align.START)
+        top.pack_start(self.label, True, True, 0)
+        btn_copy = Gtk.Button(label="Копировать всё")
+        btn_copy.set_tooltip_text("Скопировать все совпадения в формате путь:строка:текст")
+        btn_copy.connect("clicked", self.on_copy)
+        top.pack_start(btn_copy, False, False, 0)
+        btn_close = Gtk.Button(label="Закрыть")
+        btn_close.connect("clicked", lambda *_: self.destroy())
+        top.pack_start(btn_close, False, False, 0)
+
+        scrolled = Gtk.ScrolledWindow()
+        scrolled.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+        scrolled.set_vexpand(True)
+        box.pack_start(scrolled, True, True, 0)
+
+        self.store = Gtk.TreeStore(str, str, str)  # файл, строка, найдено
+        tree = Gtk.TreeView(model=self.store)
+        for title, col in (("Файл", 0), ("Строка", 1), ("Найдено", 2)):
+            c = Gtk.TreeViewColumn(title)
+            cell = Gtk.CellRendererText(ellipsize=3 if col == 2 else 0)
+            c.pack_start(cell, True)
+            c.add_attribute(cell, "text", col)
+            tree.append_column(c)
+        tree.connect("row-activated", self.on_open)
+        scrolled.add(tree)
+        GLib.timeout_add(100, self._poll)
+
+    def _poll(self) -> bool:
+        try:
+            while True:
+                kind, *payload = self.events.get_nowait()
+                if kind == "hit":
+                    self.store.append(None, list(payload))
+                    self.hits += 1
+                elif kind == "grep_done":
+                    hits, capped = payload
+                    text = f"Найдено совпадений: {hits}"
+                    if capped:
+                        text += f" (достигнут предел {GrepWorker.MAX_HITS})"
+                    self.label.set_text(text)
+                    self.parent.set_status(text)
+                elif kind == "error":
+                    self.label.set_text(f"Ошибка: {payload[0]}")
+        except queue.Empty:
+            pass
+        return True
+
+    def on_copy(self, _btn) -> None:
+        lines = [f"{row[0]}:{row[1]}:{row[2]}" for row in self.store]
+        clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+        clipboard.set_text("\n".join(lines), -1)
+        self.label.set_text(f"Скопировано строк: {len(lines)}")
+
+    def on_open(self, _tree, path, _column) -> None:
+        it = self.store.get_iter(path)
+        if it is None:
+            return
+        file_path = self.store[it][0]
+        opener = shutil.which("xdg-open") or shutil.which("gio")
+        if opener is None:
+            return
+        try:
+            if opener.endswith("gio"):
+                subprocess.Popen([opener, "open", file_path])
+            else:
+                subprocess.Popen([opener, file_path])
+        except OSError:
+            pass
+
+
+class FollowWindow(Gtk.Window):
+    """Живой поток записей журнала (tail -F) с подсветкой ошибок."""
+
+    ERROR_RE = re.compile(r"error|critical|fatal|fail(ed|ure)?", re.IGNORECASE)
+    MAX_LINES = 5000
+    TRIM_TO = 2500
+
+    def __init__(self, parent, path: str):
+        super().__init__(title=f"Слежение: {Path(path).name}")
+        self.set_default_size(900, 520)
+        self.path = path
+        self.proc = None
+        self.lines: "queue.Queue" = queue.Queue()
+        self._closed = False
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        box.set_margin_top(8)
+        box.set_margin_bottom(8)
+        box.set_margin_start(10)
+        box.set_margin_end(10)
+        self.add(box)
+
+        top = Gtk.Box(spacing=6)
+        box.pack_start(top, False, False, 0)
+        name = Gtk.Label(label=Path(path).name, halign=Gtk.Align.START)
+        name.set_tooltip_text(path)
+        top.pack_start(name, False, False, 0)
+        self.check_highlight = Gtk.CheckButton(label="Подсветка ошибок")
+        self.check_highlight.set_active(True)
+        self.check_highlight.set_tooltip_text(
+            "Строки, похожие на ошибки (error/critical/fatal/failed), — красным")
+        top.pack_start(self.check_highlight, False, False, 0)
+        self.btn_stop = Gtk.Button(label="Остановить")
+        self.btn_stop.connect("clicked", self.on_stop)
+        top.pack_start(self.btn_stop, False, False, 0)
+
+        self.scrolled = Gtk.ScrolledWindow()
+        self.scrolled.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+        self.scrolled.set_vexpand(True)
+        box.pack_start(self.scrolled, True, True, 0)
+
+        self.text = Gtk.TextView(editable=False, cursor_visible=False,
+                                 wrap_mode=Gtk.WrapMode.WORD_CHAR)
+        self.scrolled.add(self.text)
+        self.tag_err = self.text.get_buffer().create_tag()
+        self.tag_err.set_property("foreground", "#cc0000")
+        self.tag_err.set_property("weight", 700)
+
+        try:
+            self.proc = subprocess.Popen(
+                ["tail", "-n", "50", "-F", "--", path],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                start_new_session=True)
+        except OSError as exc:
+            self.text.get_buffer().set_text(f"Не удалось запустить tail: {exc}")
+            return
+        threading.Thread(target=self._read, daemon=True).start()
+        GLib.timeout_add(200, self._flush)
+        self.connect("destroy", self.on_destroy)
+
+    def _read(self) -> None:
+        if self.proc is None or self.proc.stdout is None:
+            return
+        for raw in self.proc.stdout:
+            self.lines.put(raw.decode("utf-8", errors="replace").rstrip("\n"))
+        self.lines.put(None)  # конец потока
+
+    def _flush(self) -> bool:
+        if self._closed or self.proc is None:
+            return False
+        buf = self.text.get_buffer()
+        batch = 0
+        while batch < 500:
+            try:
+                line = self.lines.get_nowait()
+            except queue.Empty:
+                break
+            if line is None:
+                self.btn_stop.set_sensitive(False)
+                continue
+            end = buf.get_end_iter()
+            if self.check_highlight.get_active() and self.ERROR_RE.search(line):
+                buf.insert_with_tags(end, line + "\n", self.tag_err)
+            else:
+                buf.insert(end, line + "\n")
+            batch += 1
+        if buf.get_line_count() > self.MAX_LINES:
+            buf.delete(buf.get_start_iter(), buf.get_iter_at_line(self.TRIM_TO))
+        if batch:
+            adj = self.scrolled.get_vadjustment()
+            adj.set_value(adj.get_upper() - adj.get_page_size())
+        return True
+
+    def on_stop(self, _btn) -> None:
+        self._kill_proc()
+        self.btn_stop.set_sensitive(False)
+        self.set_title(f"Слежение остановлено: {Path(self.path).name}")
+
+    def on_destroy(self, _win) -> None:
+        self._closed = True
+        self._kill_proc()
+
+    def _kill_proc(self) -> None:
+        if self.proc is not None and self.proc.poll() is None:
+            try:
+                os.killpg(os.getpgid(self.proc.pid), signal.SIGTERM)
+            except (ProcessLookupError, PermissionError):
+                self.proc.terminate()
+
+
 class LogsWindow(Gtk.Window):
     def __init__(self) -> None:
         super().__init__(title="Поиск лог-файлов Ubuntu")
@@ -111,6 +377,11 @@ class LogsWindow(Gtk.Window):
         self.found = 0
         self.total_size = 0
         self._stopped = False
+        self._mon_prev: dict = {}
+        self._mon_timer = None
+        self.search_window = None
+        self.grep_worker = None
+        self.follow_window = None
         self._build_ui()
         self.connect("destroy", Gtk.main_quit)
         GLib.timeout_add(100, self._poll_events)
@@ -178,6 +449,33 @@ class LogsWindow(Gtk.Window):
         for b in (self.btn_open, self.btn_dir, self.btn_copy, self.btn_save, self.btn_help):
             buttons.pack_start(b, False, False, 0)
 
+        # поиск внутри журналов, мониторинг роста и слежение
+        tools = Gtk.Box(spacing=6)
+        outer.pack_start(tools, False, False, 0)
+        tools.pack_start(Gtk.Label(label="Поиск в журналах:"), False, False, 0)
+        self.entry_search = Gtk.Entry(hexpand=True)
+        self.entry_search.set_placeholder_text(
+            "шаблон ERE, например: error|critical|failed")
+        self.entry_search.set_tooltip_text(
+            "Искать текст внутри найденных журналов (регистр не учитывается)")
+        self.entry_search.connect("activate", self.on_search_logs)
+        tools.pack_start(self.entry_search, True, True, 0)
+        self.btn_search = Gtk.Button(label="Искать ошибки")
+        self.btn_search.set_tooltip_text(
+            "grep по всем файлам из таблицы; результаты — в отдельном окне")
+        self.btn_search.connect("clicked", self.on_search_logs)
+        tools.pack_start(self.btn_search, False, False, 0)
+        self.check_monitor = Gtk.CheckButton(label="Мониторинг роста")
+        self.check_monitor.set_tooltip_text(
+            "Обновлять размеры каждые 3 секунды и показывать, какие журналы активно растут")
+        self.check_monitor.connect("toggled", self.on_monitor_toggled)
+        tools.pack_start(self.check_monitor, False, False, 0)
+        self.btn_follow = Gtk.Button(label="Следить за выбранным")
+        self.btn_follow.set_tooltip_text(
+            "Живой поток записей выбранного журнала (tail -F) с подсветкой ошибок")
+        self.btn_follow.connect("clicked", self.on_follow_selected)
+        tools.pack_start(self.btn_follow, False, False, 0)
+
         # прогресс
         self.progress = Gtk.ProgressBar(show_text=True, text="Ожидание запуска")
         outer.pack_start(self.progress, False, False, 0)
@@ -190,18 +488,20 @@ class LogsWindow(Gtk.Window):
         scrolled.set_vexpand(True)
         outer.pack_start(scrolled, True, True, 0)
 
-        # модель: размер(байты), время(сек), размер(текст), дата(текст), путь
-        self.store = Gtk.TreeStore(int, int, str, str, str)
+        # модель: размер(байты), время(сек), размер(текст), дата(текст), путь, рост
+        self.store = Gtk.TreeStore(int, int, str, str, str, str)
         self.tree = Gtk.TreeView(model=self.store)
         self.tree.set_headers_clickable(True)
         for title, text_col, sort_col in (
             ("Размер", 2, 0), ("Изменён", 3, 1), ("Журнал", 4, 4),
+            ("Рост", 5, None),
         ):
             col = Gtk.TreeViewColumn(title)
             cell = Gtk.CellRendererText(ellipsize=3 if text_col == 4 else 0)
             col.pack_start(cell, True)
             col.add_attribute(cell, "text", text_col)
-            col.set_sort_column_id(sort_col)
+            if sort_col is not None:
+                col.set_sort_column_id(sort_col)
             self.tree.append_column(col)
         scrolled.add(self.tree)
 
@@ -245,7 +545,7 @@ class LogsWindow(Gtk.Window):
                     epoch_i = int(float(epoch))
                 except ValueError:
                     continue
-                self.store.append(None, [size_i, epoch_i, human_size(size_i), mtime, path])
+                self.store.append(None, [size_i, epoch_i, human_size(size_i), mtime, path, ""])
                 self.found += 1
                 self.total_size += size_i
             elif kind == "done":
@@ -289,6 +589,7 @@ class LogsWindow(Gtk.Window):
         self.found = 0
         self.total_size = 0
         self._stopped = False
+        self._mon_prev = {}
         self.label_status.set_text("Поиск запущен…")
         self.progress.set_text("Запуск поиска…")
         self.progress.pulse()
@@ -305,6 +606,107 @@ class LogsWindow(Gtk.Window):
             f"Поиск остановлен. Найдено файлов: {self.found}")
         if self.worker is not None:
             self.worker.stop()
+
+    # ---------- поиск в журналах, мониторинг, слежение ----------
+    def set_status(self, text: str) -> None:
+        self.label_status.set_text(text)
+
+    def on_search_logs(self, _btn) -> None:
+        pattern = self.entry_search.get_text().strip()
+        if not pattern:
+            self.label_status.set_text(
+                "Введите шаблон поиска, например: error|critical|failed")
+            return
+        paths = [row[4] for row in self.store]
+        if not paths:
+            self.label_status.set_text(
+                "Таблица пуста — сначала выполните поиск журналов")
+            return
+        if self.search_window is not None:
+            self.search_window.destroy()
+        self.search_events: "queue.Queue" = queue.Queue()
+        self.search_window = SearchResultsWindow(self, self.search_events, pattern)
+        self.grep_worker = GrepWorker(pattern, paths, self.search_events)
+        self.search_window.worker = self.grep_worker
+        self.search_window.connect("destroy", self._search_window_closed)
+        self.search_window.show_all()
+        self.grep_worker.start()
+        self.label_status.set_text(
+            f"Идёт поиск «{pattern}» в {len(paths)} файл(ах)…")
+
+    def _search_window_closed(self, _win) -> None:
+        if self.grep_worker is not None:
+            self.grep_worker.stop()
+            self.grep_worker = None
+        self.search_window = None
+
+    def on_monitor_toggled(self, check) -> None:
+        self._mon_prev = {}
+        if check.get_active():
+            self._mon_timer = GLib.timeout_add_seconds(3, self._monitor_tick)
+            self.label_status.set_text("Мониторинг роста включён (обновление каждые 3 с)")
+        else:
+            if self._mon_timer:
+                GLib.source_remove(self._mon_timer)
+                self._mon_timer = None
+            it = self.store.get_iter_first()
+            while it is not None:
+                self.store.set_value(it, 5, "")
+                it = self.store.iter_next(it)
+            self.label_status.set_text("Мониторинг выключен")
+
+    def _monitor_tick(self) -> bool:
+        model = self.store
+        active = 0
+        total = 0
+        it = model.get_iter_first()
+        while it is not None:
+            total += 1
+            path = model[it][4]
+            try:
+                st = os.stat(path)
+            except OSError:
+                model.set_value(it, 5, "исчез")
+                self._mon_prev.pop(path, None)
+                it = model.iter_next(it)
+                continue
+            prev = self._mon_prev.get(path)
+            model.set_value(it, 0, st.st_size)
+            model.set_value(it, 2, human_size(st.st_size))
+            model.set_value(it, 1, int(st.st_mtime))
+            model.set_value(it, 3, datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M"))
+            if prev is None:
+                delta = "новый"
+            elif st.st_size > prev:
+                delta = "+" + human_size(st.st_size - prev)
+                active += 1
+            elif st.st_size < prev:
+                delta = "изменён"
+            else:
+                delta = ""
+            model.set_value(it, 5, delta)
+            self._mon_prev[path] = st.st_size
+            it = model.iter_next(it)
+        self.label_status.set_text(
+            f"Мониторинг: активно пишут {active} из {total} журнал(ов)")
+        return True
+
+    def on_follow_selected(self, _btn) -> None:
+        path = self.selected_path()
+        if path is None:
+            return
+        if not os.path.exists(path):
+            self.show_error(f"Файл уже не существует: {path}")
+            return
+        if self.follow_window is not None:
+            self.follow_window.present()
+            return
+        self.follow_window = FollowWindow(self, path)
+        self.follow_window.connect("destroy", self._follow_destroyed)
+        self.follow_window.show_all()
+
+    def _follow_destroyed(self, _win) -> None:
+        self.follow_window = None
 
     # ---------- операции с выбранным журналом ----------
     def selected_path(self):
@@ -392,6 +794,13 @@ class LogsWindow(Gtk.Window):
             "• Клик по заголовку столбца — сортировка; двойной клик по строке —\n"
             "  открыть журнал; правая кнопка мыши — меню действий.\n"
             "• «Сохранить отчёт…» — выгрузить список в текстовый файл.\n\n"
+            "• «Искать ошибки» — искать текст (регексп ERE, регистр не важен)\n"
+            "  внутри всех журналов из таблицы; результаты — в отдельном окне,\n"
+            "  двойной клик по совпадению открывает журнал.\n"
+            "• «Мониторинг роста» —live-обновление размеров: видно, какие\n"
+            "  приложения активно пишут на диск (столбец «Рост»).\n"
+            "• «Следить за выбранным» — новые записи журнала в реальном\n"
+            "  времени; строки с ошибками подсвечиваются красным.\n\n"
             "Безопасность: программа только читает журналы, ничего не удаляет\n"
             "и не изменяет. Журналы открываются внешними приложениями для\n"
             "просмотра.")
@@ -410,6 +819,12 @@ class LogsWindow(Gtk.Window):
 
 
 def main() -> None:
+    # моноширинный шрифт для текста в окнах слежения
+    css = Gtk.CssProvider()
+    css.load_from_data(b"textview { font-family: monospace; font-size: 10pt; }")
+    Gtk.StyleContext.add_provider_for_screen(
+        Gdk.Screen.get_default(), css,
+        Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
     window = LogsWindow()
     window.show_all()
     Gtk.main()
